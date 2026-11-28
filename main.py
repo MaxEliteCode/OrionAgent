@@ -17,6 +17,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -312,7 +313,7 @@ def main() -> None:
     print(
         "Commands: /exit or /quit to stop, /clear to reset history, "
         "/compact to summarize old turns, /remember <fact>, /memory, "
-        "/forget, /save [file], /tools to list tools\n"
+        "/forget, /save [file], /load <file>, /new, /sessions, /tools\n"
     )
 
     while True:
@@ -363,6 +364,54 @@ def main() -> None:
                 pass
             messages[0]["content"] = build_system_prompt(args.system)
             print("Memory cleared.\n")
+            continue
+        if user_input == "/new":
+            messages = [{"role": "system", "content": build_system_prompt(args.system)}]
+            print("New session started.\n")
+            continue
+        if user_input == "/sessions":
+            import glob as _glob
+
+            files = sorted(_glob.glob("chat-*.txt"))
+            if files:
+                for f in files:
+                    print(f"  {f}")
+            else:
+                print("  (no saved sessions in current directory)")
+            print()
+            continue
+        if user_input.startswith("/load"):
+            parts = user_input.split(None, 1)
+            if len(parts) < 2:
+                print("Usage: /load <file>\n")
+                continue
+            path = os.path.expanduser(parts[1].strip())
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as e:
+                print(f"Error loading {path}: {e}\n")
+                continue
+            loaded = [{"role": "system", "content": build_system_prompt(args.system)}]
+            cur_role, cur_lines = None, []
+            marker = re.compile(r"^(USER|ASSISTANT|TOOL|SYSTEM): ?(.*)$")
+
+            def flush():
+                if cur_role:
+                    loaded.append(
+                        {"role": cur_role.lower(), "content": "\n".join(cur_lines).strip()}
+                    )
+
+            for line in text.splitlines():
+                m = marker.match(line)
+                if m:
+                    flush()
+                    cur_role, cur_lines = m.group(1), [m.group(2)]
+                elif cur_role is not None:
+                    cur_lines.append(line)
+            flush()
+            messages = loaded if len(loaded) > 1 else messages
+            print(f"Loaded {len(loaded) - 1} messages from {path}\n")
             continue
         if user_input == "/save" or user_input.startswith("/save "):
             path = user_input[5:].strip() or (

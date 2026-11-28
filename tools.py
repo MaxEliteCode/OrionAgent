@@ -7,10 +7,12 @@ expects (a list of {"type": "function", "function": {...}} objects).
 """
 
 import ast
+import fnmatch
 import glob
 import math
 import operator
 import os
+import re
 import subprocess
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -20,15 +22,30 @@ from typing import Any, Dict, List, Optional
 # ---------------------------------------------------------------------------
 
 
-def read_file(path: str, max_chars: int = 20000) -> str:
-    """Read a text file and return its contents (truncated if very long)."""
+def read_file(
+    path: str,
+    max_chars: int = 20000,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+) -> str:
+    """Read a text file and return its contents (truncated if very long).
+    Optionally restrict to a 1-based line range."""
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(path):
         return f"Error: file not found: {path}"
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read(max_chars)
-        if os.path.getsize(path) > max_chars:
+            if start_line is None and end_line is None:
+                content = f.read(max_chars)
+            else:
+                lines = f.readlines()
+                lo = max(0, (start_line or 1) - 1)
+                hi = len(lines) if end_line is None else min(len(lines), end_line)
+                content = "".join(lines[lo:hi])[:max_chars]
+                content = "".join(
+                    f"{lo + i + 1}: {l}" for i, l in enumerate(content.splitlines(keepends=True))
+                )
+        if os.path.getsize(path) > max_chars and start_line is None and end_line is None:
             content += f"\n... [truncated at {max_chars} chars]"
         return content
     except OSError as e:
@@ -169,6 +186,163 @@ def list_directory(path: str = ".") -> str:
         return f"Error listing {path}: {e}"
 
 
+def grep_search(
+    pattern: str,
+    directory: str = ".",
+    file_pattern: str = "*",
+    max_results: int = 100,
+) -> str:
+    """Search file *contents* for a regex pattern. Returns file:line: match
+    lines. Uses ripgrep if available, otherwise a Python fallback."""
+    directory = os.path.abspath(os.path.expanduser(directory))
+    if not os.path.isdir(directory):
+        return f"Error: directory not found: {directory}"
+    try:
+        max_results = max(1, min(int(max_results), 500))
+    except (TypeError, ValueError):
+        max_results = 100
+
+    import shutil
+
+    rg = shutil.which("rg")
+    if rg:
+        try:
+            proc = subprocess.run(
+                [
+                    rg, "-n", "--no-heading", "--color=never",
+                    "--max-filesize", "1M",
+                    "-g", file_pattern,
+                    "-m", "20",
+                    pattern, directory,
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            lines = proc.stdout.splitlines()
+            if not lines:
+                return "No matches found."
+            if len(lines) > max_results:
+                lines = lines[:max_results]
+                suffix = f"\n... [truncated at {max_results} matches]"
+            else:
+                suffix = ""
+            return "\n".join(lines) + suffix
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return f"Error searching: {e}"
+
+    # Fallback: pure-Python recursive search
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        return f"Error: invalid regex: {e}"
+    matches = []
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+        for fn in files:
+            if file_pattern != "*" and not fnmatch.fnmatch(fn, file_pattern):
+                continue
+            fp = os.path.join(root, fn)
+            try:
+                if os.path.getsize(fp) > 1_000_000:
+                    continue
+                with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                    for i, line in enumerate(f, 1):
+                        if rx.search(line):
+                            matches.append(f"{fp}:{i}:{line.rstrip()}")
+                            if len(matches) >= max_results:
+                                return "\n".join(matches) + f"\n... [truncated at {max_results} matches]"
+            except OSError:
+                continue
+    return "\n".join(matches) if matches else "No matches found."
+
+
+def web_fetch(url: str, max_chars: int = 20000) -> str:
+    """Fetch a web page and return its text content (HTML stripped)."""
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    import html
+    import re as _re
+    import urllib.request
+
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "ia-agent/1.0"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read(2_000_000)
+            ctype = resp.headers.get("Content-Type", "")
+    except Exception as e:
+        return f"Error fetching {url}: {e}"
+
+    if "html" in ctype or raw[:200].lstrip().lower().startswith(b"<!"):
+        text = raw.decode("utf-8", errors="replace")
+        text = _re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", text)
+        text = _re.sub(r"(?s)<[^>]+>", " ", text)
+        text = html.unescape(text)
+        text = _re.sub(r"[ \t]+", " ", text)
+        text = _re.sub(r"\n\s*\n+", "\n\n", text)
+    else:
+        text = raw.decode("utf-8", errors="replace")
+
+    text = text.strip()
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n... [truncated at {max_chars} chars]"
+    return text
+
+
+TODO_PATH = os.path.expanduser("~/.ia_todos.json")
+
+
+def _load_todos() -> List[str]:
+    try:
+        import json
+
+        with open(TODO_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_todos(todos: List[str]) -> None:
+    import json
+
+    try:
+        with open(TODO_PATH, "w", encoding="utf-8") as f:
+            json.dump(todos, f)
+    except OSError:
+        pass
+
+
+def todo_add(text: str) -> str:
+    """Add an item to the persistent todo list."""
+    todos = _load_todos()
+    todos.append(text)
+    _save_todos(todos)
+    return f"Added todo #{len(todos)}: {text}"
+
+
+def todo_list() -> str:
+    """List all todo items."""
+    todos = _load_todos()
+    if not todos:
+        return "Todo list is empty."
+    return "\n".join(f"{i + 1}. {t}" for i, t in enumerate(todos))
+
+
+def todo_done(index: int) -> str:
+    """Remove a completed todo item by its 1-based number."""
+    todos = _load_todos()
+    try:
+        idx = int(index) - 1
+        if idx < 0 or idx >= len(todos):
+            return f"Error: no todo #{index} (have {len(todos)} items)"
+        removed = todos.pop(idx)
+        _save_todos(todos)
+        return f"Completed: {removed}"
+    except (TypeError, ValueError):
+        return f"Error: invalid index '{index}'"
+
+
 def run_command(command: str, timeout: int = 30) -> str:
     """Run a shell command and return stdout+stderr (truncated)."""
     try:
@@ -214,6 +388,11 @@ TOOL_FUNCTIONS: Dict[str, Any] = {
     "list_directory": list_directory,
     "get_current_time": get_current_time,
     "run_command": run_command,
+    "grep_search": grep_search,
+    "web_fetch": web_fetch,
+    "todo_add": todo_add,
+    "todo_list": todo_list,
+    "todo_done": todo_done,
 }
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -229,6 +408,14 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "max_chars": {
                         "type": "integer",
                         "description": "Max characters to return (default 20000)",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "First line to read (1-based, optional)",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Last line to read (1-based, optional)",
                     },
                 },
                 "required": ["path"],
@@ -362,6 +549,74 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep_search",
+            "description": "Search file contents for a regex pattern across a directory. Returns file:line: matches. Use this to find where code or text is defined/used.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex pattern to search for"},
+                    "directory": {"type": "string", "description": "Directory to search (default '.')"},
+                    "file_pattern": {"type": "string", "description": "Glob filter, e.g. '*.py' (default '*')"},
+                    "max_results": {"type": "integer", "description": "Max matches (default 100)"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Fetch a web page by URL and return its text content with HTML stripped.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL to fetch (http/https)"},
+                    "max_chars": {"type": "integer", "description": "Max chars to return (default 20000)"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_add",
+            "description": "Add an item to the persistent todo list for multi-step tasks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Todo item description"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_list",
+            "description": "List all items in the todo list.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_done",
+            "description": "Mark a todo item as completed by its 1-based number.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "description": "1-based todo number"},
+                },
+                "required": ["index"],
             },
         },
     },
