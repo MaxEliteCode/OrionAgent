@@ -620,6 +620,23 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "description": "Delegate a self-contained subtask to a sub-agent with its own fresh context. The sub-agent has the same tools (except delegate_task) and returns a final answer. Use for independent research or multi-step subtasks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Complete description of the subtask to perform",
+                    },
+                },
+                "required": ["task"],
+            },
+        },
+    },
 ]
 
 

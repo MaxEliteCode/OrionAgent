@@ -11,7 +11,7 @@ this uses Ollama instead).
 
 - Terminal chat loop (`python main.py`)
 - Tool/function calling via Ollama's native `/api/chat` tools support
-- Built-in tools: file read/write/append/edit (with line ranges), content search (grep), math evaluation, file search, directory listing, web fetch, todo list, current time, shell commands (opt-in via `--enable-shell`)
+- Built-in tools: file read/write/append/edit (with line ranges), content search (grep), math evaluation, file search, directory listing, web fetch, todo list, sub-agent delegation, current time, shell commands (opt-in via `--enable-shell`)
 - Conversation history kept in memory (`/clear` to reset)
 - GPU-accelerated via Ollama/llama.cpp (Vulkan on Intel iGPU, CUDA on NVIDIA)
 

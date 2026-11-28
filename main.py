@@ -24,7 +24,7 @@ import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, run_tool
 
@@ -37,6 +37,24 @@ def effective_schemas(enable_shell: bool) -> List[Dict[str, Any]]:
     return [
         s for s in TOOL_SCHEMAS if s["function"]["name"] != "run_command"
     ]
+
+
+def subagent_schemas(enable_shell: bool) -> List[Dict[str, Any]]:
+    """Schemas for sub-agents: same tools but no delegate_task (prevents
+    recursive spawning)."""
+    return [
+        s
+        for s in effective_schemas(enable_shell)
+        if s["function"]["name"] != "delegate_task"
+    ]
+
+
+SUBAGENT_SYSTEM = (
+    "You are a sub-agent assisting a primary assistant. Complete the given "
+    "task using the available tools, then return a concise final answer "
+    "with the key results. Do not ask questions; make reasonable "
+    "assumptions and state them."
+)
 
 DEFAULT_MODEL = "qwen2.5:3b"
 DEFAULT_HOST = "http://localhost:11434"
@@ -132,6 +150,7 @@ def generate(
     messages: List[Dict[str, Any]],
     args: argparse.Namespace,
     stream: bool = True,
+    schemas: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """One chat turn. Returns {"content": str, "tool_calls": [...]}
     normalized to {"function": {"name", "arguments": dict}}.
@@ -151,7 +170,7 @@ def generate(
     payload = {
         "model": model,
         "messages": messages,
-        "tools": effective_schemas(args.enable_shell),
+        "tools": schemas if schemas is not None else effective_schemas(args.enable_shell),
         "stream": stream,
         "keep_alive": args.keep_alive,
         "options": options,
@@ -281,6 +300,55 @@ def compact_history(
     ] + recent
 
 
+def run_subagent(
+    host: str,
+    model: str,
+    task: str,
+    args: argparse.Namespace,
+) -> str:
+    """Run a self-contained sub-agent on `task` with a fresh context.
+    The sub-agent gets all tools except delegate_task (no recursion)."""
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": SUBAGENT_SYSTEM},
+        {"role": "user", "content": task},
+    ]
+    schemas = subagent_schemas(args.enable_shell)
+    max_rounds = min(args.max_tool_rounds, 6)
+
+    for _ in range(max_rounds):
+        result = generate(
+            host, model, messages, args, stream=False, schemas=schemas
+        )
+        content = result["content"]
+        tool_calls = result["tool_calls"]
+        if not tool_calls:
+            return content.strip() or "(sub-agent returned empty answer)"
+
+        messages.append(
+            {"role": "assistant", "content": content, "tool_calls": tool_calls}
+        )
+        for tc in tool_calls:
+            func = tc.get("function", {})
+            name = func.get("name", "")
+            call_args = func.get("arguments", {})
+            if isinstance(call_args, str):
+                try:
+                    call_args = json.loads(call_args)
+                except json.JSONDecodeError:
+                    call_args = {}
+            if not isinstance(call_args, dict):
+                call_args = {}
+            if name == "run_command" and not args.enable_shell:
+                tool_result = (
+                    "Error: run_command is disabled in this session."
+                )
+            else:
+                tool_result = run_tool(name, call_args)
+            messages.append({"role": "tool", "name": name, "content": tool_result})
+
+    return "(sub-agent stopped: too many tool calls)"
+
+
 def agent_turn(
     host: str,
     model: str,
@@ -319,7 +387,14 @@ def agent_turn(
             if not isinstance(call_args, dict):
                 call_args = {}
 
-            if name == "run_command" and not args.enable_shell:
+            if name == "delegate_task":
+                task = str(call_args.get("task", ""))
+                if stream:
+                    print(f"  [subagent] {task[:100]}", flush=True)
+                tool_result = run_subagent(host, model, task, args)
+                if len(tool_result) > 8000:
+                    tool_result = tool_result[:8000] + "\n... [truncated]"
+            elif name == "run_command" and not args.enable_shell:
                 tool_result = (
                     "Error: run_command is disabled. "
                     "Restart with --enable-shell to allow it."
