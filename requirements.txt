@@ -1,0 +1,2 @@
+# No Python dependencies — main.py uses only the standard library.
+# The agent requires a running Ollama server (https://ollama.com).

@@ -1,0 +1,102 @@
+# IA — Local Conversational AI Agent
+
+A fully local AI agent in Python, powered by **Ollama** (llama.cpp backend).
+No cloud APIs — after the model is pulled, everything runs offline.
+
+On machines with an Intel iGPU, llama.cpp's Vulkan backend offloads the model
+to the iGPU automatically (PyTorch/Hugging Face cannot use iGPUs — that's why
+this uses Ollama instead).
+
+## Features
+
+- Terminal chat loop (`python main.py`)
+- Tool/function calling via Ollama's native `/api/chat` tools support
+- Built-in tools: file read/write, math evaluation, file search, directory listing, current time
+- Conversation history kept in memory (`/clear` to reset)
+- GPU-accelerated via Ollama/llama.cpp (Vulkan on Intel iGPU, CUDA on NVIDIA)
+
+## Install
+
+```bash
+# 1. Install Ollama: https://ollama.com/download
+# 2. Pull a model (3-4 GB works well on iGPUs with shared memory):
+ollama pull qwen2.5:3b
+
+# 3. Run the agent (no pip install needed — stdlib only)
+cd IA
+python3 main.py
+```
+
+## Run
+
+```bash
+python main.py                          # default: qwen2.5:3b
+python main.py --model qwen3.5:2b       # any pulled Ollama model
+python main.py --host http://localhost:11434
+```
+
+Check GPU offload with `ollama ps` while the agent is running — the model
+should show `100% GPU`.
+
+### Options
+
+| Flag | Description |
+|---|---|
+| `--model NAME` | Ollama model name (default `qwen2.5:3b`) |
+| `--host URL` | Ollama server URL (default `http://localhost:11434`) |
+| `--max-new-tokens N` | Max tokens generated per reply (default 1024) |
+| `--max-tool-rounds N` | Max consecutive tool calls per message (default 8) |
+| `--greedy` | Deterministic decoding |
+| `--keep-alive DUR` | How long Ollama keeps the model loaded (default `30m`; `-1` = forever) |
+| `--num-ctx N` | Context window size (default 8192 — keeps KV cache small on iGPU) |
+| `--max-history N` | Max messages in history before oldest turns are dropped (default 40) |
+| `--system "..."` | Custom system prompt |
+
+### Chat commands
+
+- `/exit` or `/quit` — stop
+- `/clear` — reset conversation history
+- `/compact` — summarize older turns with the model to save context
+- `/tools` — list available tools
+
+## How tool calling works
+
+1. `tools.py` defines plain Python functions plus JSON schemas describing them.
+2. `main.py` sends the schemas to Ollama's `/api/chat` `tools` field.
+3. The model replies with structured `tool_calls`; the agent runs the matching
+   function, appends the result as a `tool` message, and lets the model
+   continue — all inside the same turn, up to `--max-tool-rounds` rounds.
+
+## Adding a new tool
+
+1. Write a function in `tools.py` that takes JSON-serialisable arguments and
+   returns a string:
+
+   ```python
+   def word_count(path: str) -> str:
+       with open(path, encoding="utf-8") as f:
+           return str(len(f.read().split()))
+   ```
+
+2. Register it in `TOOL_FUNCTIONS`:
+
+   ```python
+   TOOL_FUNCTIONS = {
+       ...,
+       "word_count": word_count,
+   }
+   ```
+
+3. Add a schema to `TOOL_SCHEMAS` (OpenAI-style `function` format) — see the
+   existing entries in `tools.py` for the exact shape.
+
+That's it — the model will see the new tool on the next run and can decide to
+call it.
+
+## Notes
+
+- **iGPU / shared memory:** the iGPU uses system RAM. With 15 GB total, a
+  ~2 GB Q4 model plus KV cache fits comfortably; 7B+ models will be tight.
+- **Model choice:** Qwen2.5 models are good at tool calling. Larger models
+  (`qwen2.5:7b`) are more capable but slower on iGPU.
+- Model files live in `~/.ollama/models` — delete that folder to re-download.
