@@ -11,7 +11,7 @@ this uses Ollama instead).
 
 - Terminal chat loop (`python main.py`)
 - Tool/function calling via Ollama's native `/api/chat` tools support
-- Built-in tools: file read/write, math evaluation, file search, directory listing, current time
+- Built-in tools: file read/write/append/edit, math evaluation, file search, directory listing, current time
 - Conversation history kept in memory (`/clear` to reset)
 - GPU-accelerated via Ollama/llama.cpp (Vulkan on Intel iGPU, CUDA on NVIDIA)
 
@@ -57,6 +57,9 @@ should show `100% GPU`.
 - `/exit` or `/quit` — stop
 - `/clear` — reset conversation history
 - `/compact` — summarize older turns with the model to save context
+- `/remember <fact>` — save a fact to persistent memory (`~/.ia_memory`)
+- `/memory` — show remembered facts · `/forget` — clear memory
+- `/save [file]` — export the conversation to a text file
 - `/tools` — list available tools
 
 ## How tool calling works
