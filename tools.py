@@ -11,6 +11,7 @@ import glob
 import math
 import operator
 import os
+import subprocess
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -168,6 +169,32 @@ def list_directory(path: str = ".") -> str:
         return f"Error listing {path}: {e}"
 
 
+def run_command(command: str, timeout: int = 30) -> str:
+    """Run a shell command and return stdout+stderr (truncated)."""
+    try:
+        timeout = max(1, min(int(timeout), 300))
+    except (TypeError, ValueError):
+        timeout = 30
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=os.path.expanduser("."),
+        )
+        out = proc.stdout + proc.stderr
+        status = f"[exit code {proc.returncode}]"
+        if len(out) > 8000:
+            out = out[:8000] + f"\n... [truncated, {len(out)} chars total]"
+        return f"{status}\n{out}" if out.strip() else status
+    except subprocess.TimeoutExpired:
+        return f"Error: command timed out after {timeout}s"
+    except OSError as e:
+        return f"Error running command: {e}"
+
+
 def get_current_time() -> str:
     """Return the current local date and time."""
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -186,6 +213,7 @@ TOOL_FUNCTIONS: Dict[str, Any] = {
     "search_files": search_files,
     "list_directory": list_directory,
     "get_current_time": get_current_time,
+    "run_command": run_command,
 }
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -314,6 +342,27 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "name": "get_current_time",
             "description": "Get the current local date and time.",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command on the local machine and return its output. Use for system tasks, git, package managers, etc. Dangerous commands can damage the system — use carefully.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Timeout in seconds (default 30, max 300)",
+                    },
+                },
+                "required": ["command"],
+            },
         },
     },
 ]

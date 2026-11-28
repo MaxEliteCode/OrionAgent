@@ -11,7 +11,7 @@ this uses Ollama instead).
 
 - Terminal chat loop (`python main.py`)
 - Tool/function calling via Ollama's native `/api/chat` tools support
-- Built-in tools: file read/write/append/edit, math evaluation, file search, directory listing, current time
+- Built-in tools: file read/write/append/edit, math evaluation, file search, directory listing, current time, shell commands (opt-in via `--enable-shell`)
 - Conversation history kept in memory (`/clear` to reset)
 - GPU-accelerated via Ollama/llama.cpp (Vulkan on Intel iGPU, CUDA on NVIDIA)
 
@@ -51,6 +51,7 @@ should show `100% GPU`.
 | `--num-ctx N` | Context window size (default 8192 — keeps KV cache small on iGPU) |
 | `--max-history N` | Max messages in history before oldest turns are dropped (default 40) |
 | `--system "..."` | Custom system prompt |
+| `--enable-shell` | Expose `run_command` tool (model can execute shell commands — use with caution) |
 
 ### Chat commands
 

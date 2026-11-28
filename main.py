@@ -25,6 +25,16 @@ from typing import Any, Dict, List
 
 from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, run_tool
 
+
+def effective_schemas(enable_shell: bool) -> List[Dict[str, Any]]:
+    """Tool schemas visible to the model. run_command is hidden unless
+    the user explicitly opts in with --enable-shell."""
+    if enable_shell:
+        return TOOL_SCHEMAS
+    return [
+        s for s in TOOL_SCHEMAS if s["function"]["name"] != "run_command"
+    ]
+
 DEFAULT_MODEL = "qwen2.5:3b"
 DEFAULT_HOST = "http://localhost:11434"
 MEMORY_PATH = os.path.expanduser("~/.ia_memory")
@@ -137,7 +147,7 @@ def generate(
     payload = {
         "model": model,
         "messages": messages,
-        "tools": TOOL_SCHEMAS,
+        "tools": effective_schemas(args.enable_shell),
         "stream": True,
         "keep_alive": args.keep_alive,
         "options": options,
@@ -285,6 +295,12 @@ def main() -> None:
         "(e.g. 30m, 1h, -1 for forever; default 30m)",
     )
     p.add_argument("--system", default=SYSTEM_PROMPT, help="System prompt")
+    p.add_argument(
+        "--enable-shell",
+        action="store_true",
+        help="Expose the run_command tool (model can execute shell commands "
+        "on this machine — use with caution)",
+    )
     args = p.parse_args()
 
     check_server(args.host, args.model)
@@ -405,7 +421,13 @@ def main() -> None:
                 if not isinstance(call_args, dict):
                     call_args = {}
 
-                result = run_tool(name, call_args)
+                if name == "run_command" and not args.enable_shell:
+                    result = (
+                        "Error: run_command is disabled. "
+                        "Restart with --enable-shell to allow it."
+                    )
+                else:
+                    result = run_tool(name, call_args)
                 print(f"  [tool] {name}({json.dumps(call_args)})")
                 messages.append({"role": "tool", "name": name, "content": result})
         else:
