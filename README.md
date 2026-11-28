@@ -51,6 +51,7 @@ should show `100% GPU`.
 | `--num-ctx N` | Context window size (default 8192 — keeps KV cache small on iGPU) |
 | `--max-history N` | Max messages in history before oldest turns are dropped (default 40) |
 | `--system "..."` | Custom system prompt |
+| `--serve PORT` | Run as an OpenAI-compatible API server (`POST /v1/chat/completions`) instead of the chat REPL |
 | `--enable-shell` | Expose `run_command` tool (model can execute shell commands — use with caution) |
 
 ### Chat commands
@@ -63,7 +64,23 @@ should show `100% GPU`.
 - `/save [file]` — export the conversation to a text file
 - `/load <file>` — resume a saved transcript · `/sessions` — list saved chats
 - `/new` — start a fresh session without exiting
+- `/image <path>` — attach an image to your next message (needs a vision model, e.g. `ollama pull qwen2.5vl:3b`)
+- `/remind <minutes> <text>` — set a reminder that fires while chatting
 - `/tools` — list available tools
+
+## API server mode
+
+```bash
+python3 main.py --serve 8399
+```
+
+Exposes an OpenAI-compatible endpoint so other apps can use the agent:
+
+- `POST /v1/chat/completions` — chat with full tool-calling support
+- `GET /v1/models`, `GET /health`
+
+Point any OpenAI-compatible client at `http://localhost:8399/v1` with any
+API key value.
 
 ## How tool calling works
 

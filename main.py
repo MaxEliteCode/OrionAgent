@@ -15,10 +15,12 @@ Usage:
 """
 
 import argparse
+import base64
 import json
 import os
 import re
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -129,11 +131,12 @@ def generate(
     model: str,
     messages: List[Dict[str, Any]],
     args: argparse.Namespace,
+    stream: bool = True,
 ) -> Dict[str, Any]:
-    """One streamed chat turn. Returns {"content": str, "tool_calls": [...]}.
+    """One chat turn. Returns {"content": str, "tool_calls": [...]}
+    normalized to {"function": {"name", "arguments": dict}}.
 
-    Streams content tokens to stdout as they arrive. Tool calls are
-    accumulated and normalized to {"function": {"name", "arguments": dict}}.
+    With stream=True, content tokens print to stdout as they arrive.
     """
     options: Dict[str, Any] = {
         "num_predict": args.max_new_tokens,
@@ -149,7 +152,7 @@ def generate(
         "model": model,
         "messages": messages,
         "tools": effective_schemas(args.enable_shell),
-        "stream": True,
+        "stream": stream,
         "keep_alive": args.keep_alive,
         "options": options,
     }
@@ -166,6 +169,23 @@ def generate(
             f"Cannot reach Ollama at {host} ({e}).\n"
             "Start it with `ollama serve` and pull a model with `ollama pull`."
         )
+
+    if not stream:
+        data = json.loads(resp.read().decode("utf-8"))
+        msg = data.get("message", {})
+        tcs = []
+        for tc in msg.get("tool_calls") or []:
+            func = tc.get("function", {})
+            cargs = func.get("arguments", {})
+            if isinstance(cargs, str):
+                try:
+                    cargs = json.loads(cargs)
+                except json.JSONDecodeError:
+                    cargs = {}
+            if not isinstance(cargs, dict):
+                cargs = {}
+            tcs.append({"function": {"name": func.get("name", ""), "arguments": cargs}})
+        return {"content": msg.get("content") or "", "tool_calls": tcs}
 
     content_parts: List[str] = []
     tc_chunks: List[Dict[str, Any]] = []
@@ -261,6 +281,222 @@ def compact_history(
     ] + recent
 
 
+def agent_turn(
+    host: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    args: argparse.Namespace,
+    stream: bool = True,
+) -> str:
+    """Run the tool-call loop for one user turn, appending all messages.
+    Returns the final assistant text."""
+    for _ in range(args.max_tool_rounds):
+        if stream:
+            print("Assistant: ", end="", flush=True)
+        result = generate(host, model, messages, args, stream=stream)
+        content = result["content"]
+        tool_calls = result["tool_calls"]
+
+        if not tool_calls:
+            messages.append({"role": "assistant", "content": content})
+            if stream:
+                print()
+            return content
+
+        messages.append(
+            {"role": "assistant", "content": content, "tool_calls": tool_calls}
+        )
+
+        for tc in tool_calls:
+            func = tc.get("function", {})
+            name = func.get("name", "")
+            call_args = func.get("arguments", {})
+            if isinstance(call_args, str):
+                try:
+                    call_args = json.loads(call_args)
+                except json.JSONDecodeError:
+                    call_args = {}
+            if not isinstance(call_args, dict):
+                call_args = {}
+
+            if name == "run_command" and not args.enable_shell:
+                tool_result = (
+                    "Error: run_command is disabled. "
+                    "Restart with --enable-shell to allow it."
+                )
+            else:
+                tool_result = run_tool(name, call_args)
+            if stream:
+                print(f"  [tool] {name}({json.dumps(call_args)})")
+            messages.append({"role": "tool", "name": name, "content": tool_result})
+
+    stop = "(stopped: too many consecutive tool calls)"
+    messages.append({"role": "assistant", "content": stop})
+    if stream:
+        print(f"Assistant: {stop}\n")
+    return stop
+
+
+def openai_to_ollama(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convert OpenAI chat messages to Ollama /api/chat format."""
+    out = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        images = []
+        if isinstance(content, list):
+            texts = []
+            for part in content:
+                ptype = part.get("type")
+                if ptype == "text":
+                    texts.append(part.get("text", ""))
+                elif ptype == "image_url":
+                    url = (part.get("image_url") or {}).get("url", "")
+                    if ";base64," in url:
+                        images.append(url.split(";base64,", 1)[1])
+            content = "\n".join(texts)
+        msg: Dict[str, Any] = {
+            "role": role,
+            "content": content if content is not None else "",
+        }
+        if images:
+            msg["images"] = images
+        if role == "assistant" and m.get("tool_calls"):
+            tcs = []
+            for tc in m["tool_calls"]:
+                f = tc.get("function", {})
+                a = f.get("arguments", "{}")
+                if isinstance(a, str):
+                    try:
+                        a = json.loads(a)
+                    except json.JSONDecodeError:
+                        a = {}
+                if not isinstance(a, dict):
+                    a = {}
+                tcs.append({"function": {"name": f.get("name", ""), "arguments": a}})
+            msg["tool_calls"] = tcs
+        if role == "tool":
+            msg["name"] = m.get("name") or "tool"
+        out.append(msg)
+    return out
+
+
+def ollama_tc_to_openai(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for i, tc in enumerate(tool_calls):
+        f = tc.get("function", {})
+        out.append(
+            {
+                "id": f"call_{i}",
+                "type": "function",
+                "function": {
+                    "name": f.get("name", ""),
+                    "arguments": json.dumps(f.get("arguments", {})),
+                },
+            }
+        )
+    return out
+
+
+def run_server(args: argparse.Namespace) -> None:
+    """OpenAI-compatible HTTP server wrapping the agent."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, obj: Dict[str, Any]) -> None:
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"status": "ok"})
+            elif self.path == "/v1/models":
+                self._send(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": args.model,
+                                "object": "model",
+                                "created": 0,
+                                "owned_by": "ollama",
+                            }
+                        ],
+                    },
+                )
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                self._send(404, {"error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, json.JSONDecodeError):
+                self._send(400, {"error": "invalid JSON"})
+                return
+
+            req_messages = openai_to_ollama(body.get("messages", []))
+            if not any(m.get("role") == "system" for m in req_messages):
+                req_messages.insert(
+                    0, {"role": "system", "content": build_system_prompt(args.system)}
+                )
+            else:
+                for m in req_messages:
+                    if m.get("role") == "system":
+                        m["content"] = build_system_prompt(str(m.get("content", "")))
+                        break
+
+            messages = req_messages
+            agent_turn(args.host, args.model, messages, args, stream=False)
+
+            final = messages[-1]
+            content = final.get("content") or ""
+            had_tools = any(m.get("role") == "tool" for m in messages)
+
+            msg: Dict[str, Any] = {"role": "assistant", "content": content}
+            finish = "stop"
+            # If the run stopped early due to tool rounds, surface the calls
+            # isn't tracked here; tool use is executed internally.
+            self._send(
+                200,
+                {
+                    "id": f"chatcmpl-{int(datetime.now().timestamp())}",
+                    "object": "chat.completion",
+                    "created": int(datetime.now().timestamp()),
+                    "model": body.get("model", args.model),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish,
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                },
+            )
+
+        def log_message(self, fmt, *a):  # quieter logs
+            sys.stderr.write("[serve] " + fmt % a + "\n")
+
+    server = ThreadingHTTPServer(("0.0.0.0", args.serve), Handler)
+    print(f"OpenAI-compatible API listening on http://0.0.0.0:{args.serve}")
+    print(f"  POST /v1/chat/completions   GET /v1/models   GET /health")
+    print("Ctrl+C to stop.\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer stopped.")
+        server.server_close()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Local Ollama agent with tool calling")
     p.add_argument("--model", default=DEFAULT_MODEL, help="Ollama model name")
@@ -302,18 +538,32 @@ def main() -> None:
         help="Expose the run_command tool (model can execute shell commands "
         "on this machine — use with caution)",
     )
+    p.add_argument(
+        "--serve",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="Run as an OpenAI-compatible API server on this port instead "
+        "of the interactive chat",
+    )
     args = p.parse_args()
 
     check_server(args.host, args.model)
 
+    if args.serve is not None:
+        run_server(args)
+        return
+
     system_prompt = build_system_prompt(args.system)
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    pending_images: List[str] = []
 
     print(f"\nAgent ready. Model: {args.model} @ {args.host}")
     print(
         "Commands: /exit or /quit to stop, /clear to reset history, "
         "/compact to summarize old turns, /remember <fact>, /memory, "
-        "/forget, /save [file], /load <file>, /new, /sessions, /tools\n"
+        "/forget, /save [file], /load <file>, /new, /sessions, /image <path>, "
+        "/remind <min> <text>, /tools\n"
     )
 
     while True:
@@ -434,56 +684,44 @@ def main() -> None:
             print()
             continue
 
-        messages.append({"role": "user", "content": user_input})
+        if user_input.startswith("/image"):
+            parts = user_input.split(None, 1)
+            if len(parts) < 2:
+                print("Usage: /image <path> — attaches image to your next message\n")
+                continue
+            path = os.path.expanduser(parts[1].strip())
+            try:
+                if os.path.getsize(path) > 20 * 1024 * 1024:
+                    print("Image too large (max 20 MB)\n")
+                    continue
+                with open(path, "rb") as f:
+                    pending_images.append(base64.b64encode(f.read()).decode("ascii"))
+                print(f"Image attached ({len(pending_images)} pending). "
+                      "Requires a vision model (e.g. qwen2.5vl:3b).\n")
+            except OSError as e:
+                print(f"Error reading image: {e}\n")
+            continue
+        if user_input.startswith("/remind"):
+            m = re.match(r"^/remind\s+(\d+(?:\.\d+)?)\s+(.+)$", user_input)
+            if not m:
+                print("Usage: /remind <minutes> <text>\n")
+                continue
+            minutes, text = float(m.group(1)), m.group(2)
+
+            def fire(t=text):
+                print(f"\n*** Reminder: {t} ***\n", flush=True)
+
+            threading.Timer(minutes * 60, fire).start()
+            print(f"Reminder set for {minutes} minute(s).\n")
+            continue
+
+        user_msg: Dict[str, Any] = {"role": "user", "content": user_input}
+        if pending_images:
+            user_msg["images"] = pending_images
+            pending_images = []
+        messages.append(user_msg)
         trim_history(messages, args.max_history)
-
-        for _ in range(args.max_tool_rounds):
-            print("Assistant: ", end="", flush=True)
-            result = generate(args.host, args.model, messages, args)
-            content = result["content"]
-            tool_calls = result["tool_calls"]
-
-            if not tool_calls:
-                messages.append({"role": "assistant", "content": content})
-                print()
-                break
-
-            # Append the assistant turn verbatim (Ollama expects the
-            # tool_calls field preserved in history).
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": tool_calls,
-                }
-            )
-
-            for tc in tool_calls:
-                func = tc.get("function", {})
-                name = func.get("name", "")
-                call_args = func.get("arguments", {})
-                if isinstance(call_args, str):
-                    try:
-                        call_args = json.loads(call_args)
-                    except json.JSONDecodeError:
-                        call_args = {}
-                if not isinstance(call_args, dict):
-                    call_args = {}
-
-                if name == "run_command" and not args.enable_shell:
-                    result = (
-                        "Error: run_command is disabled. "
-                        "Restart with --enable-shell to allow it."
-                    )
-                else:
-                    result = run_tool(name, call_args)
-                print(f"  [tool] {name}({json.dumps(call_args)})")
-                messages.append({"role": "tool", "name": name, "content": result})
-        else:
-            print("Assistant: (stopped: too many consecutive tool calls)\n")
-            messages.append(
-                {"role": "assistant", "content": "(stopped: too many tool calls)"}
-            )
+        agent_turn(args.host, args.model, messages, args)
 
 
 if __name__ == "__main__":
