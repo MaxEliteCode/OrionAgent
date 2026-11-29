@@ -1,2 +1,7 @@
-# No Python dependencies — main.py uses only the standard library.
-# The agent requires a running Ollama server (https://ollama.com).
+# The core agent has ZERO required dependencies (pure Python standard library).
+# The agent only requires a running Ollama server (https://ollama.com).
+#
+# Optional dependencies: install for the enhanced CLI UI (rich formatting,
+# autocomplete, command history, status cards, and spinners):
+rich>=13.0.0
+prompt_toolkit>=3.0.0

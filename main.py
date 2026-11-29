@@ -1,4 +1,4 @@
-"""Fully local conversational AI agent powered by Ollama.
+"""OrionAgent — Fully local conversational AI agent powered by Ollama.
 
 Uses a local Ollama server (llama.cpp backend, Vulkan-accelerated on Intel
 iGPUs) instead of Hugging Face Transformers — PyTorch cannot use integrated
@@ -16,22 +16,58 @@ Usage:
 
 import argparse
 import base64
+from contextlib import nullcontext
+import glob as _glob
 import json
 import os
 import re
 import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import urllib.error
 import urllib.request
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from functools import lru_cache
+from typing import Any, Dict, List, Optional, Tuple
 
-from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, run_tool
+from commands import COMMANDS, CommandContext, dispatch_command
+from tools import (
+    TOOL_FUNCTIONS,
+    TOOL_SCHEMAS,
+    resolve_path,
+    run_tool,
+    set_sandbox_root,
+)
+from ui import (
+    ThinkingSpinner,
+    get_user_input,
+    init_prompt_session,
+    print_assistant_header,
+    print_banner,
+    print_notice,
+    print_file_diff,
+    print_subagent_end,
+    print_subagent_start,
+    print_tool_call,
+    print_tool_result,
+    run_bottom_prompt,
+)
+
+# Thread pool for blocking I/O (Ollama HTTP, shell commands, web fetch).
+# Keeps the chat loop responsive and gives us clean per-call timeouts.
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ia-tool")
+
+# Cumulative token usage for the session, filled from Ollama's reported
+# eval_count / prompt_eval_count on each completed request. Powers /usage.
+_SESSION_TOKENS: Dict[str, int] = {"prompt": 0, "completion": 0}
 
 
+@lru_cache(maxsize=2)
 def effective_schemas(enable_shell: bool) -> List[Dict[str, Any]]:
     """Tool schemas visible to the model. run_command is hidden unless
-    the user explicitly opts in with --enable-shell."""
+    the user explicitly opts in with --enable-shell. Results are cached
+    since the schema list only depends on the enable_shell flag."""
     if enable_shell:
         return TOOL_SCHEMAS
     return [
@@ -39,9 +75,10 @@ def effective_schemas(enable_shell: bool) -> List[Dict[str, Any]]:
     ]
 
 
+@lru_cache(maxsize=2)
 def subagent_schemas(enable_shell: bool) -> List[Dict[str, Any]]:
     """Schemas for sub-agents: same tools but no delegate_task (prevents
-    recursive spawning)."""
+    recursive spawning). Results are cached."""
     return [
         s
         for s in effective_schemas(enable_shell)
@@ -56,24 +93,112 @@ SUBAGENT_SYSTEM = (
     "assumptions and state them."
 )
 
-DEFAULT_MODEL = "qwen2.5:3b"
+DEFAULT_MODEL = "qwen3.5:2b"
 DEFAULT_HOST = "http://localhost:11434"
-MEMORY_PATH = os.path.expanduser("~/.ia_memory")
+
+
+def _get_base_dir() -> str:
+    home = os.path.expanduser("~")
+    try:
+        test_file = os.path.join(home, ".ia_test_write")
+        with open(test_file, "a"):
+            pass
+        os.remove(test_file)
+        return home
+    except OSError:
+        return os.path.abspath(".")
+
+
+BASE_DATA_DIR = _get_base_dir()
+MEMORY_PATH = os.path.join(BASE_DATA_DIR, ".ia_memory")
+SESSIONS_DIR = os.path.join(BASE_DATA_DIR, ".ia_sessions")
+
+
+def ensure_sessions_dir() -> None:
+    try:
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+    except OSError:
+        pass
+
+
+def session_path(name: str) -> str:
+    return os.path.join(SESSIONS_DIR, name)
+
+
+def save_session(messages: List[Dict[str, Any]], name: Optional[str] = None) -> str:
+    """Save the conversation (minus system prompt) to a dated session file."""
+    ensure_sessions_dir()
+    if name is None:
+        name = "session-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt"
+    elif not name.endswith(".txt"):
+        name = name + ".txt"
+    path = session_path(name)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            for m in messages[1:]:
+                role = m.get("role", "?")
+                content = m.get("content") or ""
+                f.write(f"{role.upper()}: {content}\n\n")
+        return path
+    except OSError as e:
+        return f"Error saving session: {e}"
+
+
+# Image magic byte signatures (stdlib-only validation, no PIL needed).
+_IMAGE_MAGIC = {
+    b"\x89PNG\r\n\x1a\n": "png",
+    b"\xff\xd8\xff": "jpeg",
+    b"GIF87a": "gif",
+    b"GIF89a": "gif",
+    b"BM": "bmp",
+}
+_IMAGE_WEBP_PREFIX = b"RIFF"
+_IMAGE_WEBP_MARK = b"WEBP"
+
+
+def is_valid_image(path: str) -> Tuple[bool, Optional[str]]:
+    """Validate that `path` is a supported image by checking magic bytes.
+    Returns (is_ok, format_or_None)."""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(32)
+    except OSError:
+        return False, None
+    if len(header) < 4:
+        return False, None
+    for magic, fmt in _IMAGE_MAGIC.items():
+        if header.startswith(magic):
+            return True, fmt
+    if header.startswith(_IMAGE_WEBP_PREFIX) and _IMAGE_WEBP_MARK in header[8:12]:
+        return True, "webp"
+    return False, None
+
 
 SYSTEM_PROMPT = (
-    "You are a helpful local AI assistant with access to tools that can read "
+    "You are OrionAgent, a helpful local AI assistant with access to tools that can read "
     "and write files, search folders, and compute. Use the provided tools "
     "when they help answer the user's request. After receiving a tool result, "
     "continue the conversation naturally."
 )
 
 
+_memory_cache: Optional[str] = None
+
+
 def load_memory() -> str:
-    try:
-        with open(MEMORY_PATH, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
-        return ""
+    global _memory_cache
+    if _memory_cache is None:
+        try:
+            with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+                _memory_cache = f.read().strip()
+        except OSError:
+            _memory_cache = ""
+    return _memory_cache
+
+
+def clear_memory_cache() -> None:
+    global _memory_cache
+    _memory_cache = None
 
 
 def build_system_prompt(base: str) -> str:
@@ -144,19 +269,16 @@ def _merge_tool_calls(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def generate(
+def _generate_blocking(
     host: str,
     model: str,
     messages: List[Dict[str, Any]],
     args: argparse.Namespace,
     stream: bool = True,
     schemas: Optional[List[Dict[str, Any]]] = None,
+    spinner: Optional[ThinkingSpinner] = None,
 ) -> Dict[str, Any]:
-    """One chat turn. Returns {"content": str, "tool_calls": [...]}
-    normalized to {"function": {"name", "arguments": dict}}.
-
-    With stream=True, content tokens print to stdout as they arrive.
-    """
+    """Blocking Ollama /api/chat call (runs in the thread pool)."""
     options: Dict[str, Any] = {
         "num_predict": args.max_new_tokens,
         "num_ctx": args.num_ctx,
@@ -174,6 +296,9 @@ def generate(
         "stream": stream,
         "keep_alive": args.keep_alive,
         "options": options,
+        # Ask thinking-capable models (qwen3.x, gpt-oss, ...) to emit
+        # reasoning; ignored by models that don't support it.
+        "think": bool(getattr(args, "think", True)),
     }
     req = urllib.request.Request(
         f"{host}/api/chat",
@@ -181,17 +306,42 @@ def generate(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        resp = urllib.request.urlopen(req, timeout=600)
-    except urllib.error.URLError as e:
+    last_error = None
+    retries = max(0, int(getattr(args, "retry_attempts", 3)))
+    for attempt in range(retries + 1):
+        try:
+            resp = urllib.request.urlopen(req, timeout=600)
+            break
+        except urllib.error.URLError as e:
+            last_error = e
+            if attempt < retries:
+                backoff = min(2 ** attempt, 30)
+                print(
+                    f"  [retry] Ollama unreachable ({e}), retrying in {backoff}s "
+                    f"({attempt + 1}/{retries})...",
+                    flush=True,
+                )
+                time.sleep(backoff)
+            else:
+                if spinner:
+                    spinner.stop()
+                raise SystemExit(
+                    f"Cannot reach Ollama at {host} after {retries} retries ({e}).\n"
+                    "Start it with `ollama serve` and pull a model with `ollama pull`."
+                )
+    else:
+        if spinner:
+            spinner.stop()
         raise SystemExit(
-            f"Cannot reach Ollama at {host} ({e}).\n"
+            f"Cannot reach Ollama at {host} after {retries} retries ({last_error}).\n"
             "Start it with `ollama serve` and pull a model with `ollama pull`."
         )
 
     if not stream:
         data = json.loads(resp.read().decode("utf-8"))
         msg = data.get("message", {})
+        _SESSION_TOKENS["prompt"] += int(data.get("prompt_eval_count") or 0)
+        _SESSION_TOKENS["completion"] += int(data.get("eval_count") or 0)
         tcs = []
         for tc in msg.get("tool_calls") or []:
             func = tc.get("function", {})
@@ -208,6 +358,8 @@ def generate(
 
     content_parts: List[str] = []
     tc_chunks: List[Dict[str, Any]] = []
+    first_token = True
+    think_started = False
     with resp:
         for line in resp:
             line = line.strip()
@@ -218,29 +370,126 @@ def generate(
             except json.JSONDecodeError:
                 continue
             msg = chunk.get("message") or {}
+
+            # Reasoning tokens (thinking models) stream first, dimmed.
+            think_piece = msg.get("thinking")
+            if think_piece:
+                if not think_started:
+                    think_started = True
+                    sys.stdout.write("\x1b[2;3m✦ Thinking\n")
+                    sys.stdout.flush()
+                sys.stdout.write(think_piece)
+                sys.stdout.flush()
+
             piece = msg.get("content")
             if piece:
+                if first_token:
+                    if spinner:
+                        spinner.stop()
+                    first_token = False
+                    # Close the dim thinking section before the answer.
+                    sys.stdout.write("\x1b[0m\n" if think_started else "")
+                    sys.stdout.write("\x1b[35m")
+                    sys.stdout.flush()
                 content_parts.append(piece)
-                print(piece, end="", flush=True)
+                sys.stdout.write(piece)
+                sys.stdout.flush()
+            # Accumulate real token counts when the stream finishes.
+            if chunk.get("done"):
+                _SESSION_TOKENS["prompt"] += int(
+                    chunk.get("prompt_eval_count") or 0
+                )
+                _SESSION_TOKENS["completion"] += int(
+                    chunk.get("eval_count") or 0
+                )
             tc_chunks.extend(msg.get("tool_calls") or [])
+
+    # Thinking streamed but no answer content followed (e.g. tool-call-only
+    # round): close the dim section so later output isn't italicized.
+    if think_started and first_token:
+        sys.stdout.write("\x1b[0m\n")
+        sys.stdout.flush()
+
+    if spinner:
+        spinner.stop()
 
     content = "".join(content_parts)
     if content:
-        print()  # newline after streamed content
+        sys.stdout.write("\x1b[0m\n")
+        sys.stdout.flush()
     return {"content": content, "tool_calls": _merge_tool_calls(tc_chunks)}
 
 
-def trim_history(messages: List[Dict[str, Any]], max_messages: int) -> None:
+def generate(
+    host: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    args: argparse.Namespace,
+    stream: bool = True,
+    schemas: Optional[List[Dict[str, Any]]] = None,
+    spinner: Optional[ThinkingSpinner] = None,
+) -> Dict[str, Any]:
+    """One chat turn. Returns {"content": str, "tool_calls": [...]}
+    normalized to {"function": {"name", "arguments": dict}}.
+
+    With stream=True, content tokens print to stdout as they arrive.
+    Runs the blocking Ollama HTTP call in the thread pool so it can be
+    interrupted cleanly (Ctrl+C) and timed out.
+    """
+    future = _EXECUTOR.submit(
+        _generate_blocking, host, model, messages, args, stream, schemas, spinner
+    )
+    try:
+        return future.result(timeout=600)
+    except FuturesTimeoutError:
+        if spinner:
+            spinner.stop()
+        future.cancel()
+        raise SystemExit("Ollama request timed out after 600s.")
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token estimate (stdlib-only): ~4 chars per token."""
+    return max(1, len(text) // 4)
+
+
+def message_tokens(m: Dict[str, Any]) -> int:
+    """Estimate tokens for a single message (content + role overhead)."""
+    content = m.get("content") or ""
+    return estimate_tokens(content) + 8  # small per-message overhead
+
+
+def trim_history(
+    messages: List[Dict[str, Any]],
+    max_messages: int,
+    max_tokens: Optional[int] = None,
+) -> None:
     """Drop oldest complete turns (user message + its replies) so the
-    history stays under max_messages. Only called at user-turn boundaries,
-    so tool-call groups are never split."""
-    while len(messages) > max_messages:
+    history stays under max_messages and/or max_tokens. Only called at
+    user-turn boundaries, so tool-call groups are never split."""
+    while len(messages) > max_messages or (
+        max_tokens is not None
+        and sum(message_tokens(m) for m in messages) > max_tokens
+    ):
         i = 1  # keep system prompt at index 0
         while i < len(messages) and messages[i].get("role") != "user":
             i += 1
         if i >= len(messages):
             break
         del messages[1:i]
+
+
+def trim_tool_result(result: str, max_chars: int = 4000) -> str:
+    """Trim a tool result to max_chars, keeping head and tail so the model
+    sees both the beginning and end of large outputs."""
+    if len(result) <= max_chars:
+        return result
+    half = max_chars // 2
+    return (
+        result[:half]
+        + f"\n... [trimmed {len(result) - max_chars} chars, showing head + tail] ...\n"
+        + result[-half:]
+    )
 
 
 def compact_history(
@@ -275,16 +524,17 @@ def compact_history(
         "assistant learned. Be concise.\n\n" + transcript
     )
 
-    print("  [compact] summarizing older turns...", flush=True)
+    print_notice("Summarizing older turns to save context...", "info")
     summary = generate(
         host,
         model,
         [{"role": "user", "content": prompt}],
         args,
+        stream=False,
     )["content"].strip()
 
     if not summary:
-        print("  [compact] summarization failed; dropping oldest turns instead")
+        print_notice("Summarization failed; dropping oldest turns instead.", "warning")
         return [messages[0]] + recent
 
     return [
@@ -343,10 +593,59 @@ def run_subagent(
                     "Error: run_command is disabled in this session."
                 )
             else:
-                tool_result = run_tool(name, call_args)
+                future = _EXECUTOR.submit(run_tool, name, call_args)
+                try:
+                    tool_result = future.result(timeout=60)
+                except FuturesTimeoutError:
+                    future.cancel()
+                    tool_result = f"Error: tool '{name}' timed out after 60s."
+            tool_result = trim_tool_result(tool_result, args.max_tool_result_chars)
             messages.append({"role": "tool", "name": name, "content": tool_result})
 
     return "(sub-agent stopped: too many tool calls)"
+
+
+# Tools that modify files — we snapshot the file before/after to show a diff.
+_FILE_WRITE_TOOLS = {"write_file", "edit_file", "append_file"}
+_DIFF_SNAPSHOT_LIMIT = 200_000
+
+
+def _read_snapshot(path: str) -> Optional[str]:
+    """Read a file for diffing; None if missing/unreadable."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(_DIFF_SNAPSHOT_LIMIT)
+    except OSError:
+        return None
+
+
+def _diff_target(call_args: Dict[str, Any]) -> Optional[str]:
+    """Resolve the sandbox path a file-writing tool call targets."""
+    raw = call_args.get("path")
+    if not raw:
+        return None
+    resolved, err = resolve_path(str(raw))
+    return resolved if not err else None
+
+
+def _print_file_diff(
+    name: str,
+    call_args: Dict[str, Any],
+    before: Optional[str],
+    tool_result: str,
+) -> None:
+    """Print an inline diff after a successful file-writing tool call."""
+    if name not in _FILE_WRITE_TOOLS or not tool_result:
+        return
+    if tool_result.startswith("Error"):
+        return
+    path = _diff_target(call_args)
+    if not path:
+        return
+    after = _read_snapshot(path)
+    if after is None:
+        return
+    print_file_diff(path, before or "", after)
 
 
 def agent_turn(
@@ -358,22 +657,28 @@ def agent_turn(
 ) -> str:
     """Run the tool-call loop for one user turn, appending all messages.
     Returns the final assistant text."""
+    printed_header = False
     for _ in range(args.max_tool_rounds):
-        if stream:
-            print("Assistant: ", end="", flush=True)
-        result = generate(host, model, messages, args, stream=stream)
+        if stream and not printed_header:
+            print_assistant_header()
+            printed_header = True
+
+        spinner = ThinkingSpinner("Thinking...") if stream else None
+        with spinner or nullcontext():
+            result = generate(
+                host, model, messages, args, stream=stream, spinner=spinner
+            )
         content = result["content"]
         tool_calls = result["tool_calls"]
 
         if not tool_calls:
             messages.append({"role": "assistant", "content": content})
-            if stream:
-                print()
             return content
 
         messages.append(
             {"role": "assistant", "content": content, "tool_calls": tool_calls}
         )
+        printed_header = False
 
         for tc in tool_calls:
             func = tc.get("function", {})
@@ -387,28 +692,55 @@ def agent_turn(
             if not isinstance(call_args, dict):
                 call_args = {}
 
+            if stream:
+                print_tool_call(name, call_args)
+
+            # Snapshot the file before a write so we can diff it after.
+            diff_before: Optional[str] = None
+            if name in _FILE_WRITE_TOOLS:
+                target = _diff_target(call_args)
+                if target:
+                    diff_before = _read_snapshot(target)
+
+            t0 = time.time()
             if name == "delegate_task":
                 task = str(call_args.get("task", ""))
                 if stream:
-                    print(f"  [subagent] {task[:100]}", flush=True)
+                    print_subagent_start(task)
                 tool_result = run_subagent(host, model, task, args)
+                elapsed = time.time() - t0
                 if len(tool_result) > 8000:
                     tool_result = tool_result[:8000] + "\n... [truncated]"
+                if stream:
+                    print_subagent_end(tool_result, elapsed)
             elif name == "run_command" and not args.enable_shell:
                 tool_result = (
                     "Error: run_command is disabled. "
                     "Restart with --enable-shell to allow it."
                 )
+                elapsed = time.time() - t0
+                if stream:
+                    print_tool_result(name, tool_result, elapsed)
             else:
-                tool_result = run_tool(name, call_args)
-            if stream:
-                print(f"  [tool] {name}({json.dumps(call_args)})")
+                # Run blocking tool I/O in the thread pool with a timeout.
+                future = _EXECUTOR.submit(run_tool, name, call_args)
+                try:
+                    tool_result = future.result(timeout=60)
+                except FuturesTimeoutError:
+                    future.cancel()
+                    tool_result = f"Error: tool '{name}' timed out after 60s."
+                elapsed = time.time() - t0
+                if stream:
+                    print_tool_result(name, tool_result, elapsed)
+                    _print_file_diff(name, call_args, diff_before, tool_result)
+
+            tool_result = trim_tool_result(tool_result, args.max_tool_result_chars)
             messages.append({"role": "tool", "name": name, "content": tool_result})
 
     stop = "(stopped: too many consecutive tool calls)"
     messages.append({"role": "assistant", "content": stop})
     if stream:
-        print(f"Assistant: {stop}\n")
+        print_notice(stop, "warning")
     return stop
 
 
@@ -573,7 +905,7 @@ def run_server(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Local Ollama agent with tool calling")
+    p = argparse.ArgumentParser(description="OrionAgent — Local Ollama agent with tool calling")
     p.add_argument("--model", default=DEFAULT_MODEL, help="Ollama model name")
     p.add_argument("--host", default=DEFAULT_HOST, help="Ollama server URL")
     p.add_argument("--max-new-tokens", type=int, default=1024)
@@ -592,10 +924,32 @@ def main() -> None:
         "are dropped; default 40)",
     )
     p.add_argument(
+        "--max-history-tokens",
+        type=int,
+        default=None,
+        help="Max estimated tokens kept in conversation history "
+        "(oldest turns are dropped to stay under this; default None = "
+        "no token cap, only --max-history applies)",
+    )
+    p.add_argument(
         "--max-tool-rounds",
         type=int,
         default=8,
         help="Max consecutive tool-call rounds per user message",
+    )
+    p.add_argument(
+        "--max-tool-result-chars",
+        type=int,
+        default=4000,
+        help="Max characters per tool result kept in conversation history "
+        "(larger outputs are head/tail trimmed; default 4000)",
+    )
+    p.add_argument(
+        "--retry-attempts",
+        type=int,
+        default=3,
+        help="Number of retries with exponential backoff for Ollama API "
+        "connection errors (default 3; 0 = no retries)",
     )
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--top-p", type=float, default=0.8)
@@ -608,10 +962,25 @@ def main() -> None:
     )
     p.add_argument("--system", default=SYSTEM_PROMPT, help="System prompt")
     p.add_argument(
+        "--think",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Request reasoning from thinking-capable models "
+        "(default: on; use --no-think to disable)",
+    )
+    p.add_argument(
         "--enable-shell",
         action="store_true",
         help="Expose the run_command tool (model can execute shell commands "
         "on this machine — use with caution)",
+    )
+    p.add_argument(
+        "--sandbox",
+        default=".",
+        metavar="DIR",
+        help="Directory the agent's file tools are allowed to touch "
+        "(default: current directory). The model cannot read or write "
+        "files outside this root.",
     )
     p.add_argument(
         "--serve",
@@ -625,6 +994,9 @@ def main() -> None:
 
     check_server(args.host, args.model)
 
+    # Confine the agent's file tools to the sandbox directory.
+    sandbox_dir = set_sandbox_root(args.sandbox)
+
     if args.serve is not None:
         run_server(args)
         return
@@ -633,170 +1005,87 @@ def main() -> None:
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     pending_images: List[str] = []
 
-    print(f"\nAgent ready. Model: {args.model} @ {args.host}")
-    print(
-        "Commands: /exit or /quit to stop, /clear to reset history, "
-        "/compact to summarize old turns, /remember <fact>, /memory, "
-        "/forget, /save [file], /load <file>, /new, /sessions, /image <path>, "
-        "/remind <min> <text>, /tools\n"
+    schemas = effective_schemas(args.enable_shell)
+    prompt_session = init_prompt_session(
+        SESSIONS_DIR, command_names=[name for name in COMMANDS]
     )
 
-    while True:
-        try:
-            user_input = input("You: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nBye!")
-            break
+    # Shared state handed to every slash-command handler. Handlers mutate
+    # `messages` and `pending_images` in place, so the same list objects are
+    # used everywhere (no rebinding).
+    cmd_ctx = CommandContext(
+        messages,
+        args,
+        pending_images,
+        sessions_dir=SESSIONS_DIR,
+        memory_path=MEMORY_PATH,
+        save_session=save_session,
+        session_path=session_path,
+        ensure_sessions_dir=ensure_sessions_dir,
+        is_valid_image=is_valid_image,
+        load_memory=load_memory,
+        clear_memory_cache=clear_memory_cache,
+        build_system_prompt=build_system_prompt,
+        compact_history=compact_history,
+        effective_schemas=effective_schemas,
+        message_tokens=message_tokens,
+        session_tokens=_SESSION_TOKENS,
+    )
+
+    def handle_input(user_input: str) -> bool:
         if not user_input:
-            continue
-        if user_input in ("/exit", "/quit"):
-            break
-        if user_input == "/clear":
-            messages = [{"role": "system", "content": build_system_prompt(args.system)}]
-            print("History cleared.\n")
-            continue
-        if user_input == "/compact":
-            old_len = len(messages)
-            messages = compact_history(args.host, args.model, messages, args)
-            if len(messages) < old_len:
-                print(f"Compacted {old_len} -> {len(messages)} messages.\n")
-            else:
-                print("Nothing to compact (history is short).\n")
-            continue
-        if user_input.startswith("/remember"):
-            fact = user_input[len("/remember"):].strip()
-            if not fact:
-                print("Usage: /remember <fact to remember>\n")
-                continue
-            try:
-                with open(MEMORY_PATH, "a", encoding="utf-8") as f:
-                    f.write(f"- {fact}\n")
-            except OSError as e:
-                print(f"Error writing memory: {e}\n")
-                continue
-            messages[0]["content"] = build_system_prompt(args.system)
-            print(f"Remembered: {fact}\n")
-            continue
-        if user_input == "/memory":
-            mem = load_memory()
-            print(mem if mem else "(memory is empty)")
-            print()
-            continue
-        if user_input == "/forget":
-            try:
-                os.remove(MEMORY_PATH)
-            except OSError:
-                pass
-            messages[0]["content"] = build_system_prompt(args.system)
-            print("Memory cleared.\n")
-            continue
-        if user_input == "/new":
-            messages = [{"role": "system", "content": build_system_prompt(args.system)}]
-            print("New session started.\n")
-            continue
-        if user_input == "/sessions":
-            import glob as _glob
-
-            files = sorted(_glob.glob("chat-*.txt"))
-            if files:
-                for f in files:
-                    print(f"  {f}")
-            else:
-                print("  (no saved sessions in current directory)")
-            print()
-            continue
-        if user_input.startswith("/load"):
-            parts = user_input.split(None, 1)
-            if len(parts) < 2:
-                print("Usage: /load <file>\n")
-                continue
-            path = os.path.expanduser(parts[1].strip())
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    text = f.read()
-            except OSError as e:
-                print(f"Error loading {path}: {e}\n")
-                continue
-            loaded = [{"role": "system", "content": build_system_prompt(args.system)}]
-            cur_role, cur_lines = None, []
-            marker = re.compile(r"^(USER|ASSISTANT|TOOL|SYSTEM): ?(.*)$")
-
-            def flush():
-                if cur_role:
-                    loaded.append(
-                        {"role": cur_role.lower(), "content": "\n".join(cur_lines).strip()}
-                    )
-
-            for line in text.splitlines():
-                m = marker.match(line)
-                if m:
-                    flush()
-                    cur_role, cur_lines = m.group(1), [m.group(2)]
-                elif cur_role is not None:
-                    cur_lines.append(line)
-            flush()
-            messages = loaded if len(loaded) > 1 else messages
-            print(f"Loaded {len(loaded) - 1} messages from {path}\n")
-            continue
-        if user_input == "/save" or user_input.startswith("/save "):
-            path = user_input[5:].strip() or (
-                "chat-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".txt"
-            )
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    for m in messages[1:]:
-                        role = m.get("role", "?")
-                        content = m.get("content") or ""
-                        f.write(f"{role.upper()}: {content}\n\n")
-                print(f"Saved {len(messages) - 1} messages to {path}\n")
-            except OSError as e:
-                print(f"Error saving: {e}\n")
-            continue
-        if user_input == "/tools":
-            print("Available tools:")
-            for name in sorted(TOOL_FUNCTIONS):
-                print(f"  - {name}")
-            print()
-            continue
-
-        if user_input.startswith("/image"):
-            parts = user_input.split(None, 1)
-            if len(parts) < 2:
-                print("Usage: /image <path> — attaches image to your next message\n")
-                continue
-            path = os.path.expanduser(parts[1].strip())
-            try:
-                if os.path.getsize(path) > 20 * 1024 * 1024:
-                    print("Image too large (max 20 MB)\n")
-                    continue
-                with open(path, "rb") as f:
-                    pending_images.append(base64.b64encode(f.read()).decode("ascii"))
-                print(f"Image attached ({len(pending_images)} pending). "
-                      "Requires a vision model (e.g. qwen2.5vl:3b).\n")
-            except OSError as e:
-                print(f"Error reading image: {e}\n")
-            continue
-        if user_input.startswith("/remind"):
-            m = re.match(r"^/remind\s+(\d+(?:\.\d+)?)\s+(.+)$", user_input)
-            if not m:
-                print("Usage: /remind <minutes> <text>\n")
-                continue
-            minutes, text = float(m.group(1)), m.group(2)
-
-            def fire(t=text):
-                print(f"\n*** Reminder: {t} ***\n", flush=True)
-
-            threading.Timer(minutes * 60, fire).start()
-            print(f"Reminder set for {minutes} minute(s).\n")
-            continue
+            return True
+        # Anything starting with "/" is a command — it is dispatched to the
+        # registry in commands.py and NEVER forwarded to the model.
+        if user_input.startswith("/"):
+            return dispatch_command(user_input, cmd_ctx)
 
         user_msg: Dict[str, Any] = {"role": "user", "content": user_input}
         if pending_images:
-            user_msg["images"] = pending_images
-            pending_images = []
+            # Copy the list: the message keeps its own snapshot of the images.
+            user_msg["images"] = list(pending_images)
+            pending_images.clear()
         messages.append(user_msg)
-        trim_history(messages, args.max_history)
+        max_tokens = getattr(args, "max_history_tokens", None)
+        trim_history(messages, args.max_history, max_tokens)
         agent_turn(args.host, args.model, messages, args)
+        return True
+
+    if prompt_session is not None:
+        try:
+            run_bottom_prompt(
+                handle_input,
+                title=f"OrionAgent — {args.model}",
+                preamble=lambda: (
+                    print_banner(
+                        args.model,
+                        args.host,
+                        args.num_ctx,
+                        len(schemas),
+                        args.enable_shell,
+                    ),
+                    print_notice(f"File tools sandboxed to: {sandbox_dir}", "info"),
+                ),
+            )
+        except KeyboardInterrupt:
+            print_notice("Goodbye!", "info")
+    else:
+        print_banner(
+            args.model,
+            args.host,
+            args.num_ctx,
+            len(schemas),
+            args.enable_shell,
+        )
+        print_notice(f"File tools sandboxed to: {sandbox_dir}", "info")
+        while True:
+            try:
+                user_input = get_user_input(prompt_session)
+            except (EOFError, KeyboardInterrupt):
+                print_notice("Goodbye!", "info")
+                break
+            if not handle_input(user_input):
+                break
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# IA — Local Conversational AI Agent
+# OrionAgent — Local Conversational AI Agent
 
 A fully local AI agent in Python, powered by **Ollama** (llama.cpp backend).
 No cloud APIs — after the model is pulled, everything runs offline.
@@ -9,11 +9,14 @@ this uses Ollama instead).
 
 ## Features
 
-- Terminal chat loop (`python main.py`)
-- Tool/function calling via Ollama's native `/api/chat` tools support
-- Built-in tools: file read/write/append/edit (with line ranges), content search (grep), math evaluation, file search, directory listing, web fetch, todo list, sub-agent delegation, current time, shell commands (opt-in via `--enable-shell`)
-- Conversation history kept in memory (`/clear` to reset)
-- GPU-accelerated via Ollama/llama.cpp (Vulkan on Intel iGPU, CUDA on NVIDIA)
+- **Modern Terminal UI**: Clean, beautiful CLI inspired by Antigravity / Claude Code with rounded Unicode boxes, subtle color palettes, and spinners.
+- **Intelligent Auto-Completion & History**: Tab-completion for all slash commands and file paths, persistent arrow-key history across sessions (`~/.ia_history`).
+- **Real-Time Tool Visualizers**: Tool executions show status icons (`●`, `✔`, `✖`), formatted parameters, elapsed execution times, and output metrics.
+- **Diagnostics Dashboard (`/status`)**: View real-time message turn counts, context window fill percentage, memory items, and active settings.
+- **Interactive Command & Tool Guides**: Rich tables for `/help`, `/tools`, and `/sessions`.
+- **Tool/function calling**: Native Ollama `/api/chat` tools support with file read/write/edit, content grep, math evaluation, file search, web fetch, todo list, sub-agent delegation, and optional shell execution (`--enable-shell`).
+- **Memory & Session Persistence**: Save/resume sessions (`~/.ia_sessions`), persistent facts (`~/.ia_memory`), image attachments for vision models, and reminders.
+- **GPU-accelerated**: Zero cloud dependencies via Ollama/llama.cpp (Vulkan on Intel iGPU, CUDA on NVIDIA).
 
 ## Install
 
@@ -22,7 +25,10 @@ this uses Ollama instead).
 # 2. Pull a model (3-4 GB works well on iGPUs with shared memory):
 ollama pull qwen2.5:3b
 
-# 3. Run the agent (no pip install needed — stdlib only)
+# 3. Optional: install recommended CLI UI enhancements
+pip install -r requirements.txt
+
+# 4. Run the agent
 cd IA
 python3 main.py
 ```
@@ -56,17 +62,20 @@ should show `100% GPU`.
 
 ### Chat commands
 
-- `/exit` or `/quit` — stop
-- `/clear` — reset conversation history
+- `/help` — display interactive command table guide
+- `/status` — display session metrics, message stats, and context usage
+- `/exit` or `/quit` — save session and exit
+- `/clear` — reset conversation history (previous session auto-saved)
 - `/compact` — summarize older turns with the model to save context
 - `/remember <fact>` — save a fact to persistent memory (`~/.ia_memory`)
 - `/memory` — show remembered facts · `/forget` — clear memory
 - `/save [file]` — export the conversation to a text file
 - `/load <file>` — resume a saved transcript · `/sessions` — list saved chats
+- `/resume <file>` — resume a session from `~/.ia_sessions`
 - `/new` — start a fresh session without exiting
 - `/image <path>` — attach an image to your next message (needs a vision model, e.g. `ollama pull qwen2.5vl:3b`)
 - `/remind <minutes> <text>` — set a reminder that fires while chatting
-- `/tools` — list available tools
+- `/tools` — list available tools and schemas
 
 ## API server mode
 

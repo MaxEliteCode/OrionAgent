@@ -9,13 +9,124 @@ expects (a list of {"type": "function", "function": {...}} objects).
 import ast
 import fnmatch
 import glob
+import html
+import json
 import math
 import operator
 import os
-import re
+import re as _re
+import shutil
 import subprocess
+import time
+import urllib.request
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Tool result memoization (read-only tools only)
+# ---------------------------------------------------------------------------
+
+# Tools whose results are safe to cache (deterministic, read-only).
+_CACHEABLE_TOOLS = {
+    "read_file",
+    "search_files",
+    "list_directory",
+    "grep_search",
+    "web_fetch",
+    "calculate",
+}
+
+# Tool result cache: key -> (result_string, expiry_timestamp)
+_TOOL_CACHE: Dict[str, Tuple[str, float]] = {}
+_TOOL_CACHE_TTL = 60.0  # seconds
+
+
+def _cache_key(name: str, arguments: Dict[str, Any]) -> str:
+    return f"{name}:{json.dumps(arguments, sort_keys=True)}"
+
+
+def _cache_get(name: str, arguments: Dict[str, Any]) -> Optional[str]:
+    if name not in _CACHEABLE_TOOLS:
+        return None
+    key = _cache_key(name, arguments)
+    entry = _TOOL_CACHE.get(key)
+    if entry is None:
+        return None
+    result, expiry = entry
+    if time.time() > expiry:
+        del _TOOL_CACHE[key]
+        return None
+    return result
+
+
+def _cache_set(name: str, arguments: Dict[str, Any], result: str) -> None:
+    if name not in _CACHEABLE_TOOLS:
+        return
+    key = _cache_key(name, arguments)
+    _TOOL_CACHE[key] = (result, time.time() + _TOOL_CACHE_TTL)
+
+
+def _cache_invalidate_path(path: str) -> None:
+    """Drop cached results for read-only tools that reference `path`."""
+    path = os.path.abspath(os.path.expanduser(path))
+    stale = [
+        k for k, (result, _) in _TOOL_CACHE.items()
+        if path in result or path in k
+    ]
+    for k in stale:
+        del _TOOL_CACHE[k]
+
+
+# ---------------------------------------------------------------------------
+# Sandbox: confine every file tool to a single root directory
+# ---------------------------------------------------------------------------
+#
+# The agent can read/write/run code, but only inside `_SANDBOX_ROOT`.
+# Paths are resolved with realpath() so symlinks cannot be used to escape.
+# run_command() executes with cwd=sandbox root — note a shell command can
+# still `cd` elsewhere, so treat run_command as trusted-ish (it already
+# requires --enable-shell).
+
+_SANDBOX_ROOT: Optional[str] = None
+
+
+def set_sandbox_root(path: str) -> str:
+    """Set the directory the agent's file tools may touch.
+    Returns the resolved absolute path."""
+    global _SANDBOX_ROOT
+    root = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    _SANDBOX_ROOT = root
+    return root
+
+
+def sandbox_root() -> str:
+    """Current sandbox root (defaults to the process cwd if unset)."""
+    return _SANDBOX_ROOT or os.path.realpath(os.getcwd())
+
+
+def _resolve(path: str) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve `path` to an absolute path inside the sandbox.
+
+    Relative paths are interpreted *inside* the sandbox root (the agent's
+    working directory), not the process cwd. Returns ``(resolved_path,
+    None)`` on success, or ``(None, error)`` when the path escapes the
+    sandbox root. realpath() is used so symlinks can't break out.
+    """
+    p = os.path.expanduser(path)
+    if not os.path.isabs(p):
+        p = os.path.join(sandbox_root(), p)
+    full = os.path.realpath(p)
+    root = sandbox_root()
+    if full == root or full.startswith(root + os.sep):
+        return full, None
+    return None, f"Error: path outside sandbox '{root}': {full}"
+
+
+def resolve_path(path: str) -> Tuple[Optional[str], Optional[str]]:
+    """Public wrapper for _resolve — lets main.py locate the real file a
+    tool call touched (used for live diff previews)."""
+    return _resolve(path)
+
 
 # ---------------------------------------------------------------------------
 # Tool implementations
@@ -30,7 +141,9 @@ def read_file(
 ) -> str:
     """Read a text file and return its contents (truncated if very long).
     Optionally restrict to a 1-based line range."""
-    path = os.path.abspath(os.path.expanduser(path))
+    path, err = _resolve(path)
+    if err:
+        return err
     if not os.path.isfile(path):
         return f"Error: file not found: {path}"
     try:
@@ -54,11 +167,14 @@ def read_file(
 
 def write_file(path: str, content: str) -> str:
     """Write text content to a file, creating parent directories if needed."""
-    path = os.path.abspath(os.path.expanduser(path))
+    path, err = _resolve(path)
+    if err:
+        return err
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
+        _cache_invalidate_path(path)
         return f"Wrote {len(content)} chars to {path}"
     except OSError as e:
         return f"Error writing {path}: {e}"
@@ -66,11 +182,14 @@ def write_file(path: str, content: str) -> str:
 
 def append_file(path: str, content: str) -> str:
     """Append text to a file, creating it (and parent dirs) if needed."""
-    path = os.path.abspath(os.path.expanduser(path))
+    path, err = _resolve(path)
+    if err:
+        return err
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
             f.write(content)
+        _cache_invalidate_path(path)
         return f"Appended {len(content)} chars to {path}"
     except OSError as e:
         return f"Error appending to {path}: {e}"
@@ -79,7 +198,9 @@ def append_file(path: str, content: str) -> str:
 def edit_file(path: str, old_string: str, new_string: str) -> str:
     """Replace an exact string in a file. Fails if old_string is not found
     or appears more than once (unless new_string disambiguates)."""
-    path = os.path.abspath(os.path.expanduser(path))
+    path, err = _resolve(path)
+    if err:
+        return err
     if not os.path.isfile(path):
         return f"Error: file not found: {path}"
     try:
@@ -96,56 +217,61 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
         content = content.replace(old_string, new_string, 1)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
+        _cache_invalidate_path(path)
         return f"Replaced 1 occurrence in {path}"
     except OSError as e:
         return f"Error editing {path}: {e}"
 
 
+# Constant lookup tables for calculate() — hoisted to module level so they
+# are built once instead of on every call.
+_CALC_ALLOWED_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+_CALC_FUNCS = {
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log,
+    "log2": math.log2,
+    "exp": math.exp,
+    "abs": abs,
+    "floor": math.floor,
+    "ceil": math.ceil,
+}
+_CALC_CONSTS = {"pi": math.pi, "e": math.e}
+
+
 def calculate(expression: str) -> str:
     """Evaluate a math expression safely (no function calls, no names)."""
-    allowed = {
-        ast.Add: operator.add,
-        ast.Sub: operator.sub,
-        ast.Mult: operator.mul,
-        ast.Div: operator.truediv,
-        ast.FloorDiv: operator.floordiv,
-        ast.Mod: operator.mod,
-        ast.Pow: operator.pow,
-        ast.USub: operator.neg,
-        ast.UAdd: operator.pos,
-    }
-    funcs = {
-        "sqrt": math.sqrt,
-        "sin": math.sin,
-        "cos": math.cos,
-        "tan": math.tan,
-        "log": math.log,
-        "log2": math.log2,
-        "exp": math.exp,
-        "abs": abs,
-        "floor": math.floor,
-        "ceil": math.ceil,
-    }
-    consts = {"pi": math.pi, "e": math.e}
 
     def evaluate(node: ast.AST) -> Any:
         if isinstance(node, ast.Expression):
             return evaluate(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             return node.value
-        if isinstance(node, ast.Name) and node.id in consts:
-            return consts[node.id]
-        if isinstance(node, ast.BinOp) and type(node.op) in allowed:
-            return allowed[type(node.op)](evaluate(node.left), evaluate(node.right))
-        if isinstance(node, ast.UnaryOp) and type(node.op) in allowed:
-            return allowed[type(node.op)](evaluate(node.operand))
+        if isinstance(node, ast.Name) and node.id in _CALC_CONSTS:
+            return _CALC_CONSTS[node.id]
+        if isinstance(node, ast.BinOp) and type(node.op) in _CALC_ALLOWED_OPS:
+            return _CALC_ALLOWED_OPS[type(node.op)](evaluate(node.left), evaluate(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_ALLOWED_OPS:
+            return _CALC_ALLOWED_OPS[type(node.op)](evaluate(node.operand))
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id in funcs
+            and node.func.id in _CALC_FUNCS
             and not node.keywords
         ):
-            return funcs[node.func.id](*[evaluate(a) for a in node.args])
+            return _CALC_FUNCS[node.func.id](*[evaluate(a) for a in node.args])
         raise ValueError("unsupported expression")
 
     try:
@@ -158,7 +284,9 @@ def calculate(expression: str) -> str:
 def search_files(directory: str = ".", pattern: str = "*") -> str:
     """Search for files by glob pattern inside a directory (non-recursive by
     default; use '**' in the pattern for recursion)."""
-    directory = os.path.abspath(os.path.expanduser(directory))
+    directory, err = _resolve(directory)
+    if err:
+        return err
     if not os.path.isdir(directory):
         return f"Error: directory not found: {directory}"
     matches = sorted(glob.glob(os.path.join(directory, pattern), recursive=True))
@@ -169,7 +297,9 @@ def search_files(directory: str = ".", pattern: str = "*") -> str:
 
 def list_directory(path: str = ".") -> str:
     """List the entries of a local directory."""
-    path = os.path.abspath(os.path.expanduser(path))
+    path, err = _resolve(path)
+    if err:
+        return err
     if not os.path.isdir(path):
         return f"Error: directory not found: {path}"
     try:
@@ -194,15 +324,15 @@ def grep_search(
 ) -> str:
     """Search file *contents* for a regex pattern. Returns file:line: match
     lines. Uses ripgrep if available, otherwise a Python fallback."""
-    directory = os.path.abspath(os.path.expanduser(directory))
+    directory, err = _resolve(directory)
+    if err:
+        return err
     if not os.path.isdir(directory):
         return f"Error: directory not found: {directory}"
     try:
         max_results = max(1, min(int(max_results), 500))
     except (TypeError, ValueError):
         max_results = 100
-
-    import shutil
 
     rg = shutil.which("rg")
     if rg:
@@ -259,12 +389,9 @@ def web_fetch(url: str, max_chars: int = 20000) -> str:
     """Fetch a web page and return its text content (HTML stripped)."""
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
-    import html
-    import re as _re
-    import urllib.request
 
     req = urllib.request.Request(
-        url, headers={"User-Agent": "ia-agent/1.0"}
+        url, headers={"User-Agent": "OrionAgent/1.0"}
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -294,8 +421,6 @@ TODO_PATH = os.path.expanduser("~/.ia_todos.json")
 
 def _load_todos() -> List[str]:
     try:
-        import json
-
         with open(TODO_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, list) else []
@@ -304,8 +429,6 @@ def _load_todos() -> List[str]:
 
 
 def _save_todos(todos: List[str]) -> None:
-    import json
-
     try:
         with open(TODO_PATH, "w", encoding="utf-8") as f:
             json.dump(todos, f)
@@ -356,7 +479,7 @@ def run_command(command: str, timeout: int = 30) -> str:
             capture_output=True,
             text=True,
             timeout=timeout,
-            cwd=os.path.expanduser("."),
+            cwd=sandbox_root(),
         )
         out = proc.stdout + proc.stderr
         status = f"[exit code {proc.returncode}]"
@@ -641,15 +764,25 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
 
 
 def run_tool(name: str, arguments: Dict[str, Any]) -> str:
-    """Execute a tool by name. Returns a string result (never raises)."""
+    """Execute a tool by name. Returns a string result (never raises).
+    Read-only tool results are memoized with a TTL."""
     func = TOOL_FUNCTIONS.get(name)
     if func is None:
         return f"Error: unknown tool '{name}'. Available tools: {', '.join(TOOL_FUNCTIONS)}"
     if not isinstance(arguments, dict):
         arguments = {}
+
+    # Check cache for read-only tools.
+    cached = _cache_get(name, arguments)
+    if cached is not None:
+        return cached
+
     try:
-        return str(func(**arguments))
+        result = str(func(**arguments))
     except TypeError as e:
         return f"Error calling {name}: bad arguments {arguments} ({e})"
     except Exception as e:
         return f"Error in {name}: {e}"
+
+    _cache_set(name, arguments, result)
+    return result

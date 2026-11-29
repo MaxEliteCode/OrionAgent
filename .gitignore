@@ -30,3 +30,6 @@ Thumbs.db
 dist/
 build/
 *.egg-info/
+
+# Local IA runtime data
+.ia_*
